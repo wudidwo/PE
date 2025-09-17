@@ -1,0 +1,246 @@
+PE文件结构
+
+┌───────────────────────────────┐
+│         DOS Header            │
+├───────────────────────────────┤
+│           PE Header           │
+│   (IMAGE_NT_HEADERS)          │
+│   ┌─────────────────────────┐ │
+│   │   IMAGE_FILE_HEADER (标准PE头)    │ │ ←─ 包含 NumberOfSections
+│   ├─────────────────────────┤ │
+│   │ IMAGE_OPTIONAL_HEADER32(扩展PE头) │ │
+│   │   ┌───────────────────┐ │ │
+│   │   │ DataDirectory[16] │ │ │ ←─ 指向导入/导出表
+│   │   └───────────────────┘ │ │
+│   └─────────────────────────┘ │
+├───────────────────────────────┤
+│   Section Table (段表)        │ ←─ 描述 .text/.data/.idata 等段
+│   [IMAGE_SECTION_HEADER x N]  │ <--表明有N个区段头，一一对应区段
+├───────────────────────────────┤
+│ 段 1: .text (代码)            │
+├───────────────────────────────┤
+│ 段 2: .data (全局数据)        │
+├───────────────────────────────┤
+│ 段 3: .idata (导入表在此段内) │ ←─ 实际存储导入表结构
+│   ┌───────────────────────┐   │
+│   │ IMAGE_IMPORT_DESCRIPTOR│   │
+│   │   - DLL1: kernel32.dll│   │
+│   │   - Functions:        │   │
+│   │        ExitProcess    │   │
+│   └───────────────────────┘   │
+├───────────────────────────────┤
+│ 段 4: .edata (导出表在此段内) │ ←─ 实际存储导出表结构
+└───────────────────────────────┘
+
+
+Dos header中两个重点：
+一个：结构体中第一个参数为e_magic，与之对应)
+另一个：结构体结尾为e_lfanew，是PE头的偏移地址
+
+Dos header后面是dos stub，相当于垃圾数据
+
+
+后面是PE头
+PE头中包含三个：
+1.PE标志，值为PE
+2.标准PE头
+3.扩展PE头
+
+PE头中numberofsection存有区段的数量
+
+
+PE扩展头中sizeofimage表示整个pe文件加载到内存后整个文件的大小，sizeofheader表示pe文件中所有头的大小，从DOS头到区段头，ImageBase是dll加载的默认地址【偏移量 = uibaseaddress - imagebase】 ，AddressOfEntryPoint是dll的入口点
+
+扩展PE头最后一个参数IMAGE_DATA_DIRECTORY DataDirectory[]中存储各种数据的目录的位置和大小，DataDirectory是一个结构体数组，每个元素都是一个结构体，这些数据包括导入表，导出表，重定位表等
+
+其中结构体为：
+typedef struct _IMAGE_DATA_DIRECTORY {
+    DWORD VirtualAddress;  // 该目录在内存中的 RVA（相对虚拟地址）
+    DWORD Size;            // 该目录的数据大小
+} IMAGE_DATA_DIRECTORY, *PIMAGE_DATA_DIRECTORY;
+
+通过virtualaddress就可知道各种表的位置
+
+
+PE头后面是区段头，存各种段的信息
+IMAGE_FIRST_SECTION(NTheader)可以直接获取区段头的地址
+区段头中的pointertorawdata是区段在磁盘地址（文件）中的RVA，sizeofrawdata是区段在文件中的大小,virtualladdress表示区段在内存中的RVA，区段头一般有多个，有几个区段就有几个区段头，一一对应，这些区段头的节结构体是连续排列的数组
+
+区段头后面是区段，存一些数据信息，比如导入导出表,重定位表等,
+
+导入表处理
+导入表结构体：
+typedef struct _IMAGE_IMPORT_DESCRIPTOR {
+    union {
+        DWORD   Characteristics;  // 0: 指向函数名/序号表的RVA（OriginalFirstThunk）
+        DWORD   OriginalFirstThunk;
+    } DUMMYUNIONNAME;
+    DWORD   TimeDateStamp;       // 时间戳（未绑定时为0）
+    DWORD   ForwarderChain;      // 转发链索引
+    DWORD   Name;                // DLL名称的RVA（字符串指针）     
+    DWORD   FirstThunk;          // 导入地址表（IAT）的RVA
+} IMAGE_IMPORT_DESCRIPTOR
+
+其中的name指向dll名称字符串的 rva(如"kernel32.dll")
+
+
+originalFirstThunk (Characteristics)
+OriginalFirstThunk 指向的是一个 IMAGE_THUNK_DATA 数组，每一项表示一个导入函数，用来描述导入信息（函数名或序号）
+指向: 导入名称表(INT, Import Name Table)
+内容: 包含未绑定的原始导入信息(函数名或序号)
+作用: 为加载器提供函数解析的原始数据
+别名字段: Characteristics (联合体中的另一个名称)
+
+OriginalFirstThunk 的作用：
+它指向的 IMAGE_THUNK_DATA 数组保存了函数的原始信息（名称或序号），永远不会被修改，用于在加载时解析函数地址。
+
+
+FirstThunk
+FirstThunk 指向的IMAGE_THUNK_DATA会在加载时被PE加载器替换为实际函数地址（IAT）。
+指向: 导入地址表(IAT, Import Address Table)
+内容:
+加载前: 与INT相同的信息(函数名或序号)
+加载后: 实际的函数内存地址
+作用: 运行时供程序调用的函数指针表
+
+在PE文件加载前：这个FirstThunk指向的数组的内容和 OriginalFirstThunk 指向的数组内容完全一致（存储函数序号或名称指针）。
+在PE文件加载后：操作系统加载器会将FirstThunk所指向的数组中的每个元素替换为实际函数的虚拟内存地址（此时才是真正的函数地址）。
+
+
+_IMAGE_THUNK_DATA结构体：
+// 32位
+typedef struct _IMAGE_THUNK_DATA32 {
+    union {
+        DWORD ForwarderString;  // 转发字符串的RVA
+        DWORD Function;         // 函数地址（加载后填充）
+        DWORD Ordinal;          // 函数序号（高位为1时）
+        DWORD AddressOfData;    // 指向IMAGE_IMPORT_BY_NAME结构（高位为0时）
+    } u1;
+} IMAGE_THUNK_DATA32;
+
+// 64位
+typedef struct _IMAGE_THUNK_DATA64 {
+    union {
+        ULONGLONG ForwarderString;
+        ULONGLONG Function;
+        ULONGLONG Ordinal;
+        ULONGLONG AddressOfData;
+    } u1;
+} IMAGE_THUNK_DATA64;
+
+IMAGE_TRUNK_DATA中的Ordinal指向函数序号,Ordinal是DWORD类型，32位
+高位为1：按序号导入（低31位为序号）。
+高位为0：按名称导入（指向IMAGE_IMPORT_BY_NAME）
+
+IMAGE_IMPORT_BY_NAME结构体：
+typedef struct _IMAGE_IMPORT_BY_NAME {
+    WORD    Hint;      // 函数在DLL导出表中的序号提示（可选）
+    CHAR    Name[1];   // 函数名字符串（以NULL结尾，长度可变）
+} IMAGE_IMPORT_BY_NAME;
+
+按名称导入时主要就是用这个name获取函数名称，再利用getprocaddress进行加载
+
+所以对应关系是导入表->IAT(指向一个 IMAGE_THUNK_DATA 数组)->某函数的IMAGE_THUNK_DATA结构体->u1->ordinal【再判断是按照序号导入和还是按照名称导入】，这里用IMAGE_ORDINAL_FLAG进行判断，判断后更新IAT
+
+#if _WIN64
+#define IMAGE_ORDINAL_FLAG  0X8000000000000000
+
+#elif _WIN32
+#define IMAGE_ORDINAL_FLAG 0X80000000
+#endif
+
+
+
+导入表进行加载时，需要重新定位，按照序号定位的话，需要减去导出表的基序号，PIMAGE_EXPORT_DIRECTORY-》base是个序号而不是地址
+例子：
+导出表 Base = 1
+导入函数序号 ordinal = 3
+导出地址表 uiAddressArray 起始地址为 0x1000
+计算过程：
+index = 3 - 1 = 2
+偏移量 = 2 * sizeof(DWORD) = 8
+最终地址 = 0x1000 + 8 = 0x1008
+此时 0x1008 处存储的DWORD值即为该导出函数的RVA。
+
+导出表：
+typedef struct _IMAGE_EXPORT_DIRECTORY {
+    DWORD Characteristics;           // 特性，通常为0
+    DWORD TimeDateStamp;             // 时间戳，编译时间
+    WORD  MajorVersion;              // 主版本号
+    WORD  MinorVersion;              // 次版本号
+    DWORD Name;                      // 模块名（RVA），如"kernel32.dll"
+    DWORD Base;                      // 导出函数的起始序号（通常为1）
+    DWORD NumberOfFunctions;         // 导出函数总数量（包括空洞）
+    DWORD NumberOfNames;             // 有名字的导出函数数量
+    DWORD AddressOfFunctions;       // 导出函数地址表 RVA（EAT，数组）
+    DWORD AddressOfNames;           // 导出函数名称表 RVA（数组）
+    DWORD AddressOfNameOrdinals;    // 导出函数序号表 RVA（数组）
+} IMAGE_EXPORT_DIRECTORY, *PIMAGE_EXPORT_DIRECTORY;
+
+其中base表示函数的起始序号，在上面导入表的末尾也说了，他是一个数字而不是地址
+
+导出表中有三个结构体
+概念	含义
+AddressOfNames[i]	数组元素是指向函数名字符串的 RVA（DWORD）数组,RVA+base是第i个函数名
+AddressOfNameOrdinals[i]	第 i 个函数名在函数地址表中的索引   上面这两个相对应
+AddressOfFunctions[ordinal]	对应函数的真实地址（RVA）      ordinal=AddressOfNameOrdinals[i]
+
+AddressOfFunctions在确定函数加载后的IAT时也需要使用
+
+比如：
+AddressOfNames[7]=getprocaddress
+->由得
+AddressOfNameOrdinals[7] = 5
+->于是
+AddressOfFunctions[5] = getprocaddress的地址（注意这里还得取值才是这个函数对应的地址）
+
+即AddressOfNames和AddressOfNameOrdinals的参数一致，AddressOfNameOrdinals的值是AddressOfFunctions的参数
+
+通常AddressOfNames取值用#define DEREF_32(name)  *(DWORD*)(name)  ->  DEREF_32(AddressOfNames)[这个得出的就是函数的名称]
+然而对于AddressOfNameOrdinals，用#define DEREF_16(name)  *(WORD*)(name) ->  DEREF_16(AddressOfNameOrdinals),因为AddressOfNameOrdinals是WORD类型的数组
+
+如果不用循环的i，用指针就是 -> DEREF_16(AddressOfNameOrdinals)*sizeof(DWORD)，用上面的例子就是5*sizeof(DWORD)，即相对于AddressOfFunctions的RVA
+
+
+重定位表：
+重定位表有很多块，每个块都有块头和块项，大小就是块头中的sizeofblock
+
+IMAGE_DIRECTORY_ENTRY_BASERELOC 是 PE 文件中的 基址重定位表，用于在 DLL/EXE 无法加载到默认
+基址（ImageBase）时，动态修正代码中的绝对地址。
+当 PE 文件（如 DLL）无法按 OptionalHeader.ImageBase 加载时，系统会将其重定位到其他地址。
+重定位表记录了所有需要修正的 绝对地址偏移（如全局变量、函数调用地址等）。
+即 uibaseaddress - imagebase
+
+IMAGE_DIRECTORY_ENTRY_BASERELOC 块头（8字节）
+typedef struct _IMAGE_BASE_RELOCATION {
+    DWORD   VirtualAddress;     // 当前页的起始 RVA（需按 4KB 对齐）
+址
+    DWORD   SizeOfBlock;        // 当前块的总大小（包括头和所有重定位项）
+} IMAGE_BASE_RELOCATION;
+
+紧接在 IMAGE_BASE_RELOCATION 头后的是 一组 WORD（2字节）的重定位项，结构如下：
+typedef struct
+{
+	WORD	offset : 12;//后12字节，用来指向需要修正的地址值,所以还需要加块头偏移值之后再进行解引用，才是真正需要修正的地址
+	WORD	type : 4;//重定位项的前四字节，用来确定是否需要进行重定位
+} IMAGE_RELOC, * PIMAGE_RELOC;
+ 
+// 老定义，但好用,它是是基于块头中VirtualAddress的偏移地址（RVA）。
+其中:
+高 4 位：重定位类型（常见值为 3 或 0xA）【一般可以用IMAGE_REL_BASED_DIR64来进行比较确认是否要进行重定位，而IMAGE_REL_BASED_DIR64 表示需要对一个 64 位地址（通常是指针）进行重定位修正，IMAGE_REL_BASED_HIGHLOW表示需要对一个 32 位地址（通常是指针）进行重定位修正】
+低 12 位：相对于重定位块头中VirtualAddress 的偏移量（即 (VirtualAddress + 偏移)后进行取值 = 需修正的地址）。
+
+获取重定位项的地址可以用 baseaddress + 块头中的VirtualAddress + 8
+获取重定位项的数量可以用 (块头中的sizeofnlock - 8) / 2【一个项2字节，所以除以2】
+
+经验：PE文件从硬盘加载在内存中后，其头部（包含所有头）是直接加载到内存中，之后这部分再按照内存中的对齐值大小对齐，而后的每个区段，再加载进内存时，就需要每个区段进行内存中的对齐，不满的进行填充，注意是挨个区段都会进行对齐，也就是填充，这里利用重定位表进行即可
+
+反射式注入的完整流程：
+注入阶段：
+反射加载器将 DLL 写入目标进程内存，并手动调用 DllMain，触发 DLL_PROCESS_ATTACH。
+hAppInstance 被赋值为 hinstDLL（DLL 在目标进程中的基地址）。
+查询阶段：
+外部代码（如注入器）可能通过 DLL_QUERY_HMODULE 查询 DLL 的句柄。
+此时 hAppInstance 已有效，通过 lpReserved 返回。
+后续使用：
+DLL 内部函数可通过 hAppInstance 访问资源（如 LoadString(hAppInstance, ...)）。
